@@ -18,6 +18,19 @@ Routes not measured are the ones the run could not reach honestly: they redirect
 need params the build does not provide, or answer with errors. The report names each one and
 why.
 
+## Fixes sent upstream
+
+| Project | Leak | Before | After | Fix |
+| --- | --- | --- | --- | --- |
+| [data-table-filters](https://github.com/openstatusHQ/data-table-filters) (openstatus) | a module-level `Map` keeps every dataset sent to `/api/builder` ([#131](https://github.com/openstatusHQ/data-table-filters/issues/131)) | `leak`, +23.01 MB per 1000 requests (29.0 → 121.8 MB) | `stable`, +0.22 | **merged** on Dec 27, 2026 ([#132](https://github.com/openstatusHQ/data-table-filters/pull/132)) |
+| [cal.com](#calcom) | performance marks and measures never cleared ([#30693](https://github.com/calcom/cal.diy/issues/30693)) | +0.49 to +0.52 MB per 1000 requests | +0.00 | open ([#30694](https://github.com/calcom/cal.diy/pull/30694)) |
+
+The data-table-filters figures are next-leak runs (Dec 28, 2026, 1000 requests of 100 rows per
+cycle, Next 16.2.12, Node 22.24) of a minimal app with the project's own `cache.ts` before
+(`b3a6201`) and after the fix. The full site was not measured, so it is not in the table above.
+The report names `src/app/api/builder/cache.ts` as the culprit. On `b3a6201`,
+`next-leak scan --candidates` points at the same `Map`, line 8; with the fix it reports nothing.
+
 ## cal.com
 
 Commit `ae027bb`, `apps/web`, Postgres with the migrations applied and no users, so no session. `--ci` (4 cycles ×
