@@ -63,6 +63,24 @@ describe("pinNext", () => {
     });
   });
 
+  it("pins the overrides that would win over the dependency", () => {
+    const pinned = pinNext(
+      {
+        dependencies: { next: "16.4.6" },
+        overrides: { next: "16.4.6", semver: "7.0.0", foo: { next: "16.4.6" } },
+        resolutions: { "@next/env": "16.4.6" },
+        pnpm: { overrides: { next: "16.4.6" }, neverBuiltDependencies: [] },
+      },
+      "16.4.3"
+    );
+    expect(pinned).toEqual({
+      dependencies: { next: "16.4.3" },
+      overrides: { next: "16.4.3", semver: "7.0.0", foo: { next: "16.4.6" } },
+      resolutions: { "@next/env": "16.4.3" },
+      pnpm: { overrides: { next: "16.4.3" }, neverBuiltDependencies: [] },
+    });
+  });
+
   it("leaves a package.json without dependencies as it is", () => {
     expect(pinNext({ name: "x", dependencies: null }, "1.0.0")).toEqual({ name: "x", dependencies: null });
   });
@@ -124,6 +142,68 @@ describe("prepareWorkspace", () => {
     expect(JSON.parse(await readFile(path.join(app, "package.json"), "utf8")).dependencies.next).toBe("16.4.6");
   });
 
+  it.each([
+    ["the default output directory", [".next-leak", "bisect-16.4.2-16.4.6", "workspaces"]],
+    ["an output directory of the app's own", ["tmp", "bisect", "workspaces"]],
+  ])("copies the app into %s, inside the app itself", async (_name, inside) => {
+    const { exec } = recorder();
+    const nested = path.join(app, ...inside);
+    await mkdir(path.join(app, "tmp"), { recursive: true });
+    await writeFile(path.join(app, "tmp", "notes.txt"), "kept");
+    await mkdir(path.join(app, "packages", "ui", "node_modules"), { recursive: true });
+    await writeFile(path.join(app, "packages", "ui", "index.ts"), "");
+
+    for (const version of ["16.4.2", "16.4.3"]) {
+      const result = await prepareWorkspace({ appDir: app, version, root: nested, exec });
+
+      expect(result).toEqual({ ok: true, dir: path.join(nested, `next-${version}`), reused: false });
+      expect((await readdir(result.dir)).sort()).toEqual([
+        ".next-leak-bisect.json",
+        "app",
+        "package.json",
+        "packages",
+        "tmp",
+      ]);
+      expect(await readdir(path.join(result.dir, "app"))).toEqual(["page.tsx"]);
+      expect(await readdir(path.join(result.dir, "packages", "ui"))).toEqual(["index.ts"]);
+      expect(await readFile(path.join(result.dir, "tmp", "notes.txt"), "utf8")).toBe("kept");
+      // The version prepared before this one is not copied into it.
+      await expect(readdir(path.join(result.dir, ...inside))).rejects.toThrow("ENOENT");
+    }
+  });
+
+  it("leaves out what this bisect and earlier ones wrote inside the app", async () => {
+    const { exec } = recorder();
+    // An earlier bisect that finished, one that was interrupted, and this one's measurements.
+    const finished = path.join(app, "old");
+    const interrupted = path.join(app, "cut", "workspaces");
+    const current = path.join(app, "now");
+    for (const dir of [path.join(finished, "runs"), path.join(current, "runs", "next-16.4.2")]) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, "after.heapsnapshot"), "{}");
+    }
+    await writeFile(path.join(finished, "bisect.json"), "{}");
+    await prepareWorkspace({ appDir: app, version: "16.0.0", root: interrupted, exec });
+
+    const result = await prepareWorkspace({
+      appDir: app,
+      version: "16.4.3",
+      root: path.join(current, "workspaces"),
+      exec,
+    });
+
+    const copied = await readdir(result.dir, { recursive: true });
+    expect(copied.sort()).toEqual([
+      ".next-leak-bisect.json",
+      "app",
+      path.join("app", "page.tsx"),
+      "cut",
+      path.join("cut", "workspaces"),
+      "now",
+      "package.json",
+    ]);
+  });
+
   it("reuses a workspace built for the same version", async () => {
     await prepareWorkspace({ appDir: app, version: "16.4.3", root, exec: recorder().exec });
     const again = recorder();
@@ -162,6 +242,23 @@ describe("prepareWorkspace", () => {
     expect(
       await prepareWorkspace({ appDir: app, version: "16.4.3", root, build: false, exec: afterBuild.exec })
     ).toMatchObject({ reused: true });
+  });
+
+  it("does not build a workspace that got another version than the one asked for", async () => {
+    const calls: string[] = [];
+    const exec: Exec = async (command, _args, cwd) => {
+      calls.push(command);
+      await mkdir(path.join(cwd, "node_modules", "next"), { recursive: true });
+      await writeFile(path.join(cwd, "node_modules", "next", "package.json"), JSON.stringify({ version: "16.4.6" }));
+      return { code: 0, output: "" };
+    };
+    expect(await prepareWorkspace({ appDir: app, version: "16.4.3", root, exec })).toMatchObject({
+      ok: false,
+      stage: "install",
+      reason: expect.stringContaining("npm installed next 16.4.6"),
+    });
+    expect(calls).toEqual(["npm"]);
+    expect(await prepareWorkspace({ appDir: app, version: "16.4.6", root, exec })).toMatchObject({ ok: true });
   });
 
   it("starts over when the workspace was left half-built", async () => {

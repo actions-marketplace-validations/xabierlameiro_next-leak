@@ -69,8 +69,9 @@ export type BuildCapture = {
 export type BuildRunResult = {
   appDir: string;
   /**
-   * `measured` carries a verdict. `build-failed` means the build broke for a
-   * reason that is not memory, and makes no memory claim. `nothing-to-measure`
+   * `measured` carries a verdict. `build-failed` means the build broke with no
+   * worker curve to judge: for a reason that is not memory, or, with
+   * `heapExhausted` set, out of heap before any worker ran. `nothing-to-measure`
    * means no static-generation worker ever ran. `cannot-sample` means the
    * process table could not be read, which is not the same as finding nothing
    * in it.
@@ -96,7 +97,7 @@ export type BuildRunResult = {
   netGrowthBytes: number;
   pagesGenerated: number | null;
   retentionPerPageBytes: number | null;
-  /** True when a worker hit the V8 heap limit — the finding, not a failure. */
+  /** True when the build hit the V8 heap limit: the finding when a worker ran, not a failure. */
   heapExhausted: boolean;
   /**
    * The snapshot pair captured from a worker, when one was. Attribution is an
@@ -503,7 +504,10 @@ export async function runBuildMeasurement(
   // what it set out to, and the build failing is the symptom. A build that
   // broke for any other reason stopped the measurement partway, so its curve
   // supports no claim — the samples are still reported as evidence.
-  const measured = exitCode === 0 || heapExhausted;
+  // Neither does one whose sampling stopped while the workers were still
+  // growing: what was seen before that reads as a curve that settled.
+  const measured = heapExhausted || (exitCode === 0 && samplingFailure === null);
+  const unmeasured = samplingFailure === null ? "build-failed" : "cannot-sample";
   // Running out of heap is not a shape to be inferred from, it is the outcome
   // observed. Measured for real on the #97464 repro: the worker died at
   // 1758 MB after 1252 pages and the segmented curve still read `stable`,
@@ -520,7 +524,7 @@ export async function runBuildMeasurement(
 
   return {
     appDir: target.appDir,
-    status: measured ? "measured" : "build-failed",
+    status: measured ? "measured" : unmeasured,
     samplingFailure,
     verdict: measured ? verdict : null,
     trend: measured ? trend : null,

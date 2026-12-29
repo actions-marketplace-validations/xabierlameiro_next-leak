@@ -270,8 +270,8 @@ That is a real measurement of the reproduction in
 16.2.2: no retention, and 3 GB reached under its own sustained load. The same
 app on 16.3.1 under a shorter profile still reaches 544 MB against 33.8 MB
 retained, so the shape has not gone anywhere. The note fires when the peak heap comes within
-75% of `--max-old-space`, or when peak RSS is at least 8× the retained heap
-and above 512 MB. A peak is the highest value *sampled* (every 250 ms), so it
+75% of `--max-old-space`, or when peak RSS is at least 8× what the route retains
+(heap plus external memory, which RSS counts too) and above 512 MB. A peak is the highest value *sampled* (every 250 ms), so it
 is a lower bound.
 
 A single high peak stays a note and leaves the verdict alone: one cycle that
@@ -618,7 +618,7 @@ steps:
     with:
       node-version: 24
   - run: npm ci && npm run build # next.config: output: "standalone"
-  - uses: xabierlameiro/next-leak@v0.38.5 # x-release-please-version
+  - uses: xabierlameiro/next-leak@v0.38.6 # x-release-please-version
     with:
       args: --routes /api,/blog --ci
 ```
@@ -666,7 +666,7 @@ steps:
     with:
       node-version: 24
   - run: npm ci && npm run build # next.config: output: "standalone"
-  - uses: xabierlameiro/next-leak@v0.38.5 # x-release-please-version
+  - uses: xabierlameiro/next-leak@v0.38.6 # x-release-please-version
     with:
       args: --ci
       budget: 0
@@ -832,7 +832,8 @@ Node and OS limits come from one startup check shared by all three commands.
   with `{n}` every request is a new page: on the [#97938](https://github.com/vercel/next.js/issues/97938)
   slug route about 1.3 MB each, 33 GB after five runs. After each measured
   process, next-leak removes the cache entries it wrote under
-  `.next/standalone/.next/server/app` and `.next/cache`. What the build
+  `.next/server/app`, `.next/server/pages`, `.next/server/route-cache` and
+  `.next/cache` of the standalone build. What the build
   prerendered and anything already there are kept. `next dev` persists nothing
   there, so nothing is removed.
 - **Containers.** The heap cap is a ceiling only if the container lets the

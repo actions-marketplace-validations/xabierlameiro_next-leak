@@ -776,6 +776,26 @@ describe("mutation-hardening: runner, second pass", () => {
     expect(await statuses(["/proxy"])).toEqual([["/proxy", "measured"]]);
   });
 
+  it("requests a rewrite under the base path, or as named when it opts out of it", async () => {
+    const appDir = await makeAppDir({ "/page": "app/page.js" });
+    await writeFile(
+      path.join(appDir, ".next", "routes-manifest.json"),
+      JSON.stringify({
+        version: 3,
+        basePath: "/docs",
+        staticRoutes: [],
+        dynamicRoutes: [],
+        rewrites: [
+          { source: "/docs/ext", destination: "https://httpbin.org/get" },
+          { source: "/raw", destination: "https://httpbin.org/get", basePath: false },
+        ],
+      })
+    );
+    const events: string[] = [];
+    await runMeasurement({ appDir, bootstrapPath: "/fake/bootstrap.js", routeFilter: ["/ext", "/raw"] }, makeDeps(events));
+    expect(events.filter((event) => event.startsWith("ritual:"))).toEqual(["ritual:/docs/ext", "ritual:/raw"]);
+  });
+
   it("measures a static route with a bare label — no phantom 'as' suffix", async () => {
     const appDir = await makeAppDir({ "/page": "app/page.js" });
     const progressLines: string[] = [];
@@ -878,6 +898,12 @@ describe("routeSlug", () => {
     expect(routeSlug("/a/b")).toBe("a_b");
     expect(routeSlug("/a_b")).toMatch(/^a_b-[0-9a-f]{6}$/);
     expect(routeSlug("/a/b")).not.toBe(routeSlug("/a_b"));
+  });
+
+  it("tells /root from /", () => {
+    expect(routeSlug("/")).toBe("root");
+    expect(routeSlug("/root")).toMatch(/^root-[0-9a-f]{6}$/);
+    expect(routeSlug("/root/a")).toBe("root_a");
   });
 
   it("falls back to route-<digest> when nothing sanitizable remains", () => {
@@ -1782,6 +1808,14 @@ describe("cache-driven routes", () => {
     expect(events.filter((event) => event.startsWith("ritual:"))).toEqual(["ritual:/docs", "ritual:/docs/about"]);
   });
 
+  it("records the custom server it measured, relative to the app", async () => {
+    const appDir = await makeAppDir({ "/page": "app/page.js" });
+    await writeFile(path.join(appDir, "custom.js"), "// stub\n");
+    const base = { appDir, bootstrapPath: "/fake/bootstrap.js" };
+    expect((await runMeasurement({ ...base, server: path.join(appDir, "custom.js") }, makeDeps([]))).customServer).toBe("custom.js");
+    expect(await runMeasurement(base, makeDeps([]))).not.toHaveProperty("customServer");
+  });
+
   it("skips a dynamic route whose prerendered paths are all error pages, and says so", async () => {
     const appDir = await makeAppDir({ "/blog/[slug]/page": "app/blog/[slug]/page.js" });
     await mkdir(path.join(appDir, ".next", "server", "app", "blog"), { recursive: true });
@@ -2080,6 +2114,7 @@ describe("aggregateRepetitions", () => {
       measuredRoute("leak", 3 * MB),
     ]);
     if (aggregate.status !== "measured") throw new Error("expected a measured route");
+    expect(aggregate).not.toHaveProperty("unconfirmed");
     expect(aggregate.trend.verdict).toBe("leak");
     expect(aggregate.confidence.supersededVerdict).toBeUndefined();
     expect(aggregate.repetitions).toEqual([
@@ -2590,6 +2625,54 @@ describe("confirming a borderline leak from a fresh server", () => {
         cyclesRequested: 16,
       });
       expect(progress).toContain("leak / (1/1): ran out of heap at cycle 11");
+    });
+
+    it("settles at the larger heap the two passes needed", async () => {
+      const appDir = await makeAppDir({ "/apps/page": "app/apps/page.js" });
+      const passes: Array<[number | undefined, number | undefined]> = [];
+      let roomy = 0;
+      const report = await runMeasurement(
+        { appDir, bootstrapPath: "/fake/bootstrap.js" },
+        {
+          ...makeDeps([]),
+          memoryLimit: () => null,
+          ritual: async (options) => {
+            passes.push([options.cycles, options.maxOldSpaceMb]);
+            const base = ritualResult(options.route, [291 * MB, 293 * MB, 295 * MB, 297 * MB]);
+            if (options.maxOldSpaceMb === undefined) {
+              // Dies after a cycle, which is what turned the settling pass into a finding.
+              throw new HeapExhaustedError("ran out of heap in cycle 2", {
+                memorySamples: base.memorySamples.slice(0, 2),
+                peaks: base.peaks,
+                unreclaimedSamples: [],
+                cyclesCompleted: 1,
+                cyclesRequested: 4,
+                requestsPerCycle: 5000,
+                baselineSnapshot: base.baselineSnapshot,
+              });
+            }
+            roomy += 1;
+            return {
+              ...base,
+              ...(roomy === 1 && {
+                settleOutcomes: [{ phase: "cycle 1", status: "moving" as const, polls: 40 }],
+              }),
+              trend:
+                roomy === 1
+                  ? { verdict: "stable" as const, growthPerCycle: 0.1 * MB, deltas: [] }
+                  : { verdict: "leak" as const, growthPerCycle: 2.5 * MB, deltas: [] },
+            };
+          },
+        }
+      );
+
+      expect(passes).toEqual([
+        [undefined, undefined],
+        [undefined, 2048],
+        [undefined, 2048],
+        [16, 2048],
+      ]);
+      expect(report.routes[0]).toMatchObject({ status: "measured", maxOldSpaceMb: 2048, settledBy: { cycles: 16 } });
     });
 
     // Run 2 of the #97938 slug route: two stables at 8 cycles, both growing
@@ -3361,6 +3444,25 @@ describe("measuring on next dev", () => {
     expect(registryAsked).toBe(false);
     expect(report.server).toBe("dev");
     expect(report.prerender).toBeUndefined();
+  });
+
+  it("requests the routes under the base path of the app's next.config", async () => {
+    const appDir = await devApp();
+    const loader = path.join(appDir, "node_modules", "next", "dist", "server", "config.js");
+    await mkdir(path.dirname(loader), { recursive: true });
+    await writeFile(loader, `exports.default = async () => ({ basePath: "/docs", trailingSlash: true });`);
+    const requested: string[] = [];
+    await runMeasurement(
+      { appDir, bootstrapPath: "/fake/bootstrap.js", dev: true },
+      {
+        ...makeDeps([]),
+        ritual: async (options) => {
+          requested.push(options.route);
+          return ritualResult(options.route, [29 * MB, 31 * MB, 33 * MB, 35 * MB]);
+        },
+      }
+    );
+    expect(requested).toEqual(["/docs/", "/docs/dynamic/"]);
   });
 
   it("leaves a server run unmarked and on its standalone server", async () => {

@@ -3,13 +3,16 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { aliasCandidates, readAliases, type AliasMap } from "./aliases.js";
-import { moduleSpecifiers, parseSource, SOURCE_EXTENSIONS, type Node } from "./ast.js";
+import { moduleSpecifiers, parseSource, setsBoolean, SOURCE_EXTENSIONS, type Node } from "./ast.js";
+import { importedAxiosNames, type AxiosModule } from "./axios-imports.js";
 import { MATCHERS } from "./matchers.js";
-import { compareOrdinal, isIgnoredDir } from "./project.js";
+import { compareOrdinal, isIgnoredIn } from "./project.js";
 import {
   appRoute,
   confirmation,
   coveredStaticRoute,
+  hasUnevaluatedPattern,
+  metadataRoute,
   pagesRoute,
   rankRoutes,
   readMatcher,
@@ -54,7 +57,22 @@ export type ScanOptions = {
   signal?: AbortSignal;
 };
 
-const GENERATED = /@generated|auto-generated|this file is generated/i;
+/**
+ * How a generated file announces itself. A comment that only mentions the word
+ * (`// Serves the auto-generated social images`) is on a handwritten file, and
+ * dropping it would lose its findings without a word.
+ */
+const GENERATED = new RegExp(
+  [
+    String.raw`@generated\b`,
+    String.raw`\bthis (?:file|code|module) (?:is|was|has been) (?:auto-|automatically )?generated\b`,
+    String.raw`\bthis is (?:an )?auto-generated\b`,
+    String.raw`(?:^|\n)[ \t*/]*auto-generated(?:\s*$|\s*[.,:;!-]|\s+(?:file|code|by|from|with|using)\b)`,
+    String.raw`\bauto-generated\b[\s\S]*\bdo not (?:edit|modify|change)\b`,
+    String.raw`\bdo not (?:edit|modify|change)\b[\s\S]*\bauto-generated\b`,
+  ].join("|"),
+  "i"
+);
 const SOURCE = new RegExp(`(${SOURCE_EXTENSIONS.map((extension) => extension.replace(".", String.raw`\.`)).join("|")})$`);
 const CONFIG_NAMES = ["next.config.js", "next.config.mjs", "next.config.ts", "next.config.cjs"];
 
@@ -88,7 +106,7 @@ function listSources(dir: string, into: Set<string>): void {
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (!isIgnoredDir(entry.name)) listSources(full, into);
+      if (!isIgnoredIn(dir, entry.name)) listSources(full, into);
     } else if (SOURCE.test(entry.name) && !entry.name.endsWith(".d.ts")) {
       into.add(full);
     }
@@ -103,6 +121,14 @@ function isFile(target: string): boolean {
   }
 }
 
+function indexOf(dir: string): string | null {
+  for (const extension of SOURCE_EXTENSIONS) {
+    const index = path.join(dir, `index${extension}`);
+    if (isFile(index)) return index;
+  }
+  return null;
+}
+
 /** The file a module path means: the path itself, with an extension, or its index. */
 function resolveFile(base: string): string | null {
   if (SOURCE.test(base) && isFile(base)) return base;
@@ -110,15 +136,17 @@ function resolveFile(base: string): string | null {
   // `./x.js` written for a file that is x.ts
   const bare = base.replace(/\.[cm]?jsx?$/, "");
   if (bare !== base) for (const extension of SOURCE_EXTENSIONS) if (isFile(bare + extension)) return bare + extension;
-  for (const extension of SOURCE_EXTENSIONS) {
-    const index = path.join(base, `index${extension}`);
-    if (isFile(index)) return index;
-  }
-  return null;
+  return indexOf(base);
 }
 
+/** `.`, `..`, `./lib/`: a directory, never a file beside it with the same name. */
+const NAMES_DIRECTORY = /(?:^|\/)\.{0,2}$/;
+
 function resolveSpecifier(specifier: string, from: string, aliases: AliasMap): string | null {
-  if (specifier.startsWith(".")) return resolveFile(path.resolve(path.dirname(from), specifier));
+  if (specifier.startsWith(".")) {
+    const target = path.resolve(path.dirname(from), specifier);
+    return NAMES_DIRECTORY.test(specifier) ? indexOf(target) : resolveFile(target);
+  }
   for (const candidate of aliasCandidates(specifier, aliases)) {
     const hit = resolveFile(candidate);
     if (hit !== null) return hit;
@@ -127,17 +155,21 @@ function resolveSpecifier(specifier: string, from: string, aliases: AliasMap): s
 }
 
 function ignoredPath(appDir: string, file: string): boolean {
-  return path
-    .relative(appDir, file)
-    .split(path.sep)
-    .some((segment) => segment !== ".." && isIgnoredDir(segment));
+  let parent = appDir;
+  for (const segment of path.relative(appDir, path.dirname(file)).split(path.sep)) {
+    if (segment !== ".." && isIgnoredIn(parent, segment)) return true;
+    parent = path.join(parent, segment);
+  }
+  return false;
 }
 
-type Module = { program: Node; imports: string[] };
+type Module = AxiosModule & { imports: string[] };
 
 type Entries = {
   /** route -> files that serve it directly: the page or handler, its layouts, _app and _document. */
   roots: Map<string, string[]>;
+  /** The roots that are metadata files (`/icon`, `/sitemap.xml`), not pages or handlers. */
+  metadata: Set<string>;
   proxyFile: string | null;
   files: Set<string>;
 };
@@ -159,15 +191,30 @@ function addLayouts(appRoot: string, file: string, route: string, found: Set<str
   }
 }
 
-function collectAppRoutes(appRoot: string, files: Set<string>, add: AddRoot): void {
+function textOf(file: string): string {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function collectAppRoutes(appRoot: string, files: Set<string>, metadata: Set<string>, add: AddRoot): void {
   const found = new Set<string>();
   listSources(appRoot, found);
   for (const file of found) {
     files.add(file);
+    const generated = metadataRoute(appRoot, file, () => textOf(file));
+    if (generated !== null) {
+      metadata.add(generated);
+      add(generated, file);
+      continue;
+    }
     const route = appRoute(appRoot, file);
     if (route === null) continue;
     add(route, file);
-    addLayouts(appRoot, file, route, found, add);
+    // A route handler answers on its own: no layout renders around it.
+    if (path.basename(file).startsWith("page.")) addLayouts(appRoot, file, route, found, add);
   }
 }
 
@@ -180,7 +227,7 @@ function collectPagesRoutes(pagesRoot: string, files: Set<string>, add: AddRoot)
     const route = pagesRoute(pagesRoot, file);
     if (route === null) continue;
     add(route, file);
-    if (!route.startsWith("/api")) for (const extra of shared) add(route, extra);
+    if (route !== "/api" && !route.startsWith("/api/")) for (const extra of shared) add(route, extra);
   }
 }
 
@@ -199,18 +246,19 @@ function findProxyFile(appDir: string): string | null {
 function collectEntries(appDir: string): Entries {
   const files = new Set<string>();
   const roots = new Map<string, string[]>();
+  const metadata = new Set<string>();
   const add: AddRoot = (route, file) => {
     roots.set(route, [...(roots.get(route) ?? []), file]);
   };
   for (const base of [appDir, path.join(appDir, "src")]) {
     const appRoot = path.join(base, "app");
     const pagesRoot = path.join(base, "pages");
-    if (existsSync(appRoot)) collectAppRoutes(appRoot, files, add);
+    if (existsSync(appRoot)) collectAppRoutes(appRoot, files, metadata, add);
     if (existsSync(pagesRoot)) collectPagesRoutes(pagesRoot, files, add);
   }
   const proxyFile = findProxyFile(appDir);
   if (proxyFile !== null) files.add(proxyFile);
-  return { roots, proxyFile, files };
+  return { roots, metadata, proxyFile, files };
 }
 
 type ParseState = {
@@ -239,14 +287,16 @@ function parseOne(file: string, text: string | null, state: ParseState): string[
     return [];
   }
   const imports: string[] = [];
+  const resolvedTo = new Map<string, string>();
   const next: string[] = [];
   for (const specifier of moduleSpecifiers(parsed.program)) {
     const resolved = resolveSpecifier(specifier, file, state.aliases);
     if (resolved === null || ignoredPath(state.appDir, resolved)) continue;
     imports.push(resolved);
+    resolvedTo.set(specifier, resolved);
     if (!state.seen.has(resolved)) next.push(resolved);
   }
-  state.modules.set(file, { program: parsed.program, imports });
+  state.modules.set(file, { program: parsed.program, imports, resolvedTo });
   return next;
 }
 
@@ -306,8 +356,9 @@ function routesReaching(roots: Map<string, string[]>, modules: Map<string, Modul
 function scopeHoistingOff(appDir: string): boolean {
   for (const name of CONFIG_NAMES) {
     try {
-      // Read as text, never imported: a next.config can run anything.
-      if (/turbopackScopeHoisting\s*:\s*false\b/.test(readFileSync(path.join(appDir, name), "utf8"))) return true;
+      // Parsed, never imported: a next.config can run anything.
+      const parsed = parseSource(readFileSync(path.join(appDir, name), "utf8"), name);
+      if (parsed.ok && setsBoolean(parsed.program, "turbopackScopeHoisting", false)) return true;
     } catch {
       /* no such config */
     }
@@ -327,7 +378,10 @@ export async function scanApp(options: ScanOptions): Promise<ScanReport> {
   const notParsed: ScanReport["notParsed"] = [];
   const modules = await parseAll(appDir, entries.files, aliases, notParsed, options.signal);
   const reached = routesReaching(entries.roots, modules);
-  const allRoutes = [...entries.roots.keys()];
+  // A matcher is confirmed on a page or handler, not on an icon.
+  const allRoutes = [...entries.roots.keys()].filter((route) => !entries.metadata.has(route));
+  const proxyRoots = new Map(entries.proxyFile === null ? [] : [["proxy", [entries.proxyFile]]]);
+  const behindProxy = new Set(routesReaching(proxyRoots, modules).keys());
   const skipped: ScanReport["skipped"] = [];
   const applied: ScanRule[] = [];
   for (const rule of ACTIVE_RULES) {
@@ -340,12 +394,14 @@ export async function scanApp(options: ScanOptions): Promise<ScanReport> {
   const proxyMatcher: Matcher | null =
     entries.proxyFile === null ? null : readMatcher((modules.get(entries.proxyFile) as Module | undefined)?.program ?? ({ type: "File" } as Node));
 
+  const proxyAxios = entries.proxyFile === null ? new Set<string>() : importedAxiosNames(entries.proxyFile, modules);
+
   const run = (rules: ScanRule[]): Finding[] => {
     const out: Finding[] = [];
     for (const [file, module] of [...modules].sort(([a], [b]) => a.localeCompare(b))) {
       const isProxy = file === entries.proxyFile;
       for (const rule of rules) {
-        for (const hit of MATCHERS[rule.id]?.({ program: module.program, isProxy }) ?? []) {
+        for (const hit of MATCHERS[rule.id]?.({ program: module.program, isProxy, ...(isProxy && { importedAxios: proxyAxios }) }) ?? []) {
           out.push({ rule: rule.id, file: portable(path.relative(appDir, file)), ...hit, ...describe(file, isProxy) });
         }
       }
@@ -354,18 +410,21 @@ export async function scanApp(options: ScanOptions): Promise<ScanReport> {
   };
 
   const describe = (file: string, isProxy: boolean): Pick<Finding, "routes" | "command" | "note"> => {
-    if (isProxy && proxyMatcher !== null) {
+    const routes = isProxy ? [] : rankRoutes(reached.get(file) ?? []);
+    if (routes.length === 0 && proxyMatcher !== null && behindProxy.has(file)) {
       const route = coveredStaticRoute(proxyMatcher, allRoutes);
-      const common = "every route this file's matcher covers goes through it";
-      if (proxyMatcher.kind === "unreadable") {
-        return { routes: [], command: confirmation(options.appPath, []).command, note: `${common}; the matcher could not be read, so no route is named` };
-      }
+      const common = isProxy
+        ? "every route this file's matcher covers goes through it"
+        : `${path.basename(entries.proxyFile as string)} imports this file, and every route its matcher covers goes through it`;
       if (route === null) {
-        return { routes: [], command: confirmation(options.appPath, []).command, note: `${common}; no static route of the app is covered by its matcher` };
+        const unread = proxyMatcher.kind === "unreadable" || hasUnevaluatedPattern(proxyMatcher);
+        const why = unread
+          ? "the matcher could not be read, so no route is named"
+          : "no static route of the app is covered by its matcher";
+        return { routes: [], command: confirmation(options.appPath, []).command, note: `${common}; ${why}` };
       }
       return { routes: [], command: confirmation(options.appPath, [route]).command, note: `${common}; ${route} is one of them` };
     }
-    const routes = rankRoutes(reached.get(file) ?? []);
     const { command, note } = confirmation(options.appPath, routes);
     return { routes, command, ...(note !== undefined && { note }) };
   };

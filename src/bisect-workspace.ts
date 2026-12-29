@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { stoppedForSecurityUpgrade } from "./security-stop.js";
 
@@ -39,18 +40,23 @@ export async function packageManagerOf(appDir: string): Promise<PackageManager> 
  * `eslint-config-next`) to one version. Anything else stays as the app has it.
  */
 export function pinNext(packageJson: Record<string, unknown>, version: string): Record<string, unknown> {
+  const released = (name: string): boolean =>
+    name === "next" || name === "eslint-config-next" || name.startsWith("@next/");
+  const pinIn = (deps: object): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(deps).map(([name, range]) => [name, released(name) ? version : range]));
   const pinned: Record<string, unknown> = { ...packageJson };
-  for (const field of ["dependencies", "devDependencies"] as const) {
+  // An override wins over the dependency, so one left as it is installs the
+  // same Next.js for every version of the range.
+  for (const field of ["dependencies", "devDependencies", "overrides", "resolutions"] as const) {
     const deps = packageJson[field];
     if (typeof deps !== "object" || deps === null) {
       continue;
     }
-    pinned[field] = Object.fromEntries(
-      Object.entries(deps as Record<string, string>).map(([name, range]) => [
-        name,
-        name === "next" || name === "eslint-config-next" || name.startsWith("@next/") ? version : range,
-      ])
-    );
+    pinned[field] = pinIn(deps);
+  }
+  const pnpm = packageJson["pnpm"] as { overrides?: unknown } | null | undefined;
+  if (typeof pnpm?.overrides === "object" && pnpm.overrides !== null) {
+    pinned["pnpm"] = { ...pnpm, overrides: pinIn(pnpm.overrides) };
   }
   return pinned;
 }
@@ -100,10 +106,7 @@ export async function prepareWorkspace(options: WorkspaceOptions): Promise<Works
 
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
-  await cp(options.appDir, dir, {
-    recursive: true,
-    filter: (source) => !NOT_COPIED.has(path.basename(source)) || source === options.appDir,
-  });
+  await copyApp(await realpath(options.appDir), await realpath(dir), await realpath(options.root));
   const packagePath = path.join(dir, "package.json");
   const packageJson = JSON.parse(await readFile(packagePath, "utf8")) as Record<string, unknown>;
   await writeFile(packagePath, `${JSON.stringify(pinNext(packageJson, options.version), null, 2)}\n`);
@@ -114,6 +117,15 @@ export async function prepareWorkspace(options: WorkspaceOptions): Promise<Works
   const installed = await exec(install.command, install.args, dir);
   if (installed.code !== 0) {
     return { ok: false, dir, stage: "install", reason: lastLines(installed.output) };
+  }
+  const got = await installedNext(dir);
+  if (got !== null && got !== options.version) {
+    return {
+      ok: false,
+      dir,
+      stage: "install",
+      reason: `${manager} installed next ${got}: something in the app (an override, a pnpm-workspace.yaml) fixes its version`,
+    };
   }
 
   if (!build) {
@@ -139,6 +151,39 @@ export async function prepareWorkspace(options: WorkspaceOptions): Promise<Works
   return { ok: true, dir, reused: false };
 }
 
+/**
+ * Copies the app into a workspace that may sit inside it, as the default
+ * output directory does.
+ *
+ * `fs.cp` refuses to copy a directory into its own subdirectory before it asks
+ * the filter anything, so a directory on the way to the workspace is walked
+ * here and only its other entries are handed over. What a bisect wrote is left
+ * out, this one's or another's: a version must not carry the ones built before
+ * it, nor their heap snapshots.
+ */
+async function copyApp(source: string, target: string, root: string): Promise<void> {
+  const written = new Set([root, path.join(path.dirname(root), "runs")]);
+  const wanted = (file: string): boolean =>
+    !NOT_COPIED.has(path.basename(file)) && !written.has(file) && !holdsBisect(file);
+  for (const entry of await readdir(source)) {
+    const from = path.join(source, entry);
+    const to = path.join(target, entry);
+    if (root.startsWith(from + path.sep) && !NOT_COPIED.has(entry)) {
+      await mkdir(to, { recursive: true });
+      await copyApp(from, to, root);
+      continue;
+    }
+    if (wanted(from)) {
+      await cp(from, to, { recursive: true, filter: wanted });
+    }
+  }
+}
+
+/** Whether a directory is a prepared workspace, or the output of a finished bisect. */
+function holdsBisect(dir: string): boolean {
+  return [BUILT_MARKER, "bisect.json"].some((file) => existsSync(path.join(dir, file)));
+}
+
 /** Whether `dir` holds `version`, installed, and built when a build is wanted. */
 async function readyFor(dir: string, version: string, build: boolean): Promise<boolean> {
   try {
@@ -149,6 +194,18 @@ async function readyFor(dir: string, version: string, build: boolean): Promise<b
     return marker.version === version && (marker.built === true || !build);
   } catch {
     return false;
+  }
+}
+
+/** The version of `next` in a workspace, or null when it cannot be read. */
+async function installedNext(dir: string): Promise<string | null> {
+  try {
+    const manifest = JSON.parse(await readFile(path.join(dir, "node_modules", "next", "package.json"), "utf8")) as {
+      version?: unknown;
+    };
+    return typeof manifest.version === "string" ? manifest.version : null;
+  } catch {
+    return null;
   }
 }
 

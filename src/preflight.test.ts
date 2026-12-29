@@ -59,6 +59,25 @@ describe("judgeAnswers", () => {
     expect(verdicts[0]?.reason).toContain("sample params");
   });
 
+  it("fails a bare prefix that breaks instead of answering 404", () => {
+    expect(judgeAnswers([{ ...answer("/docs/[[...slug]]", 500), requestPath: "/docs" }]).map((v) => v.status)).toEqual(["failed"]);
+  });
+
+  it("knows the bare prefix under a base path and with a param in it", () => {
+    const at = (route: string, requestPath: string): PreflightAnswer => ({ ...answer(route, 404), requestPath });
+    const statuses = (basePath: string, answers: PreflightAnswer[]) => judgeAnswers(answers, basePath).map((v) => v.status);
+    expect(
+      statuses("/docs", [at("/[[...slug]]", "/docs"), at("/[[...slug]]", "/docs/?q=1"), at("/[[...slug]]", "/docs/intro")])
+    ).toEqual(["skipped", "skipped", "failed"]);
+    expect(
+      statuses("", [
+        at("/[lang]/docs/[[...slug]]", "/en/docs"),
+        at("/[lang]/docs/[[...slug]]", "/en/docs/intro"),
+        at("/[lang]/docs/[[...slug]]", "/en/blog"),
+      ])
+    ).toEqual(["skipped", "failed", "failed"]);
+  });
+
   it("says a route redirecting to its own path redirects to itself, without advice to measure it", () => {
     const [verdict] = judgeAnswers([answer("/icon.png", 307, { location: "/icon.png" }), answer("/", 200)]);
     expect(verdict?.status).toBe("skipped");
@@ -222,6 +241,55 @@ describe("runPreflight", () => {
     const verdicts = judgeAnswers(answers ?? []);
     expect(verdicts.map((v) => v.route)).toEqual(["/[x]"]);
     expect(seen.filter((p) => p === "/a" || p === "/b").sort()).toEqual(["/a", "/b"]);
+  });
+
+  describe("looking for paths when no planned route answers 2xx", () => {
+    async function discover(status: number, location?: string) {
+      const seen: string[] = [];
+      const port = await serve((req, res) => {
+        seen.push(req.url ?? "");
+        if (req.url === "/") {
+          res.writeHead(status, location === undefined ? {} : { location }).end();
+        } else {
+          res.writeHead(req.url === "/en" ? 200 : 404).end("x");
+        }
+      });
+      const found = new Map();
+      const answers = await runPreflight(
+        {
+          appPort: port,
+          launch: { serverPath: "s.js", workDir: "w", bootstrapPath: "b.js" },
+          routes: [{ route: "/", requestPath: "/", headers: undefined, request: undefined }],
+          found,
+          discover: {
+            routes: [{ route: "/[locale]", headers: undefined, request: undefined }],
+            routesManifest: { version: 3, basePath: "", staticRoutes: [], dynamicRoutes: [{ page: "/[locale]", regex: "^/([^/]+?)(?:/)?$" }] },
+            prerenderManifest: undefined,
+            headers: undefined,
+            serve: (path: string) => path,
+          },
+        },
+        async () => ({ stderr: () => "", close: async () => {} }) as unknown as LaunchedApp
+      );
+      return { found, answers, seen };
+    }
+
+    it("follows a redirect within the app: / answers 307 to /en", async () => {
+      const { found, answers } = await discover(307, "/en");
+      expect(answers?.map((entry) => entry.probe?.status)).toEqual([307]);
+      expect([...found]).toEqual([["/[locale]", { paths: ["/en"], note: "redirect from /" }]]);
+    });
+
+    it("asks for nothing more when the redirect leaves the app", async () => {
+      const { found, seen } = await discover(307, "https://login.example.com/en");
+      expect(found.size).toBe(0);
+      expect(seen).toEqual(["/"]);
+    });
+
+    it("asks for nothing more when the app only answers errors", async () => {
+      const { seen } = await discover(500);
+      expect(seen).toEqual(["/"]);
+    });
   });
 
   it("keeps a route that did not answer as null, and returns null when the server does not start", async () => {

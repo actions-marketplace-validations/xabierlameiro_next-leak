@@ -83,7 +83,7 @@ const CATALOG: ScanRule[] = [
     id: "perf-entries-uncleared",
     title: "performance.mark or performance.measure called in a function and never cleared",
     pattern:
-      "a call to performance.mark or performance.measure (the global performance, or the one imported from perf_hooks or node:perf_hooks) inside a function body, when neither that function nor anything else in the same module calls performance.clearMarks or performance.clearMeasures. Calls at module top level do not match.",
+      "a call to performance.mark or performance.measure (the global performance, or the one imported from perf_hooks or node:perf_hooks) inside a function body, when neither that function nor anything else in the same module calls performance.clearMarks or performance.clearMeasures. Calls at module top level, and inside React effects, which do not run on the server, do not match.",
     reason:
       "Node keeps mark and measure entries in the process-wide performance timeline until they are cleared, so a function that adds one per request makes the timeline grow with traffic.",
     measuredCase: {
@@ -104,7 +104,7 @@ const CATALOG: ScanRule[] = [
     id: "axios-signal-in-proxy",
     title: "axios call with a signal option in the proxy or middleware file",
     pattern:
-      "in the proxy or middleware file only, a call on axios (the default import of 'axios', or an instance from axios.create) whose config object literal has a signal property. The same call in a route handler does not match. The rule is skipped when next.config sets experimental.turbopackScopeHoisting to false.",
+      "in the proxy or middleware file only, a call on axios (the default import of 'axios', or an instance from axios.create, also when a local module makes it and exports it) whose config object literal has a signal property. The same call in a route handler does not match. The rule is skipped when next.config sets experimental.turbopackScopeHoisting to false.",
     reason:
       "undici keeps an abort listener and a finalization-registry entry for each signal; with Turbopack scope hoisting inlining axios's signal composition, they hold each other.",
     measuredCase: {
@@ -137,7 +137,7 @@ const CATALOG: ScanRule[] = [
   {
     id: "interval-never-cleared",
     title: "setInterval never cleared",
-    pattern: "a setInterval call in a module that has no clearInterval call, at module level or inside a function.",
+    pattern: "a setInterval call in a module that has no clearInterval call, at module level or inside a function. Skipped inside React effects, which do not run on the server.",
     reason: "An interval keeps its callback and everything it closes over alive for the life of the process; one per request adds up.",
     measuredCase: null,
     falsePositives: ["one interval started once at startup for the life of the server is intended"],
